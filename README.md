@@ -17,7 +17,9 @@ actually need that, and builds those files for you.
 ## What it does
 
 - **Compares with your Claude account, not with its own history.** Claude Code
-  keeps a copy of your Claude account's skills in `~/.claude/skills/synced/`.
+  keeps a copy of your Claude account's skills: since Claude moved them to its
+  Plugins page, each skill you upload comes down as a plugin of its own in
+  `~/.claude/plugins/synced/`; older uploads are in `~/.claude/skills/synced/`.
   Skill Bridge compares each of your skills with that copy, by content, and
   packs it only when Claude has an older version. The Claude app rewrites a
   skill's frontmatter on upload, so the header is compared by meaning, not byte
@@ -30,6 +32,12 @@ actually need that, and builds those files for you.
   yet are listed; **Add to Claude** packs them.
 - **Shows what changed.** **Changes** lists every file that differs from the
   copy in your Claude account, with the changed lines, before you upload.
+- **Deletes skills.** **Move to Trash…** in a skill's **⋯** menu (or its
+  right-click menu) moves it from `~/.claude/skills` to the Trash, with any
+  `.skill` file waiting for it. A skill that is a link (into a repository, say)
+  loses only the link; its files stay. Your Claude account keeps its copy.
+  **Remove from Claude…** opens claude.ai at your plugins, where you delete it:
+  Claude gives apps no way to delete skills from a personal account.
 - **Drag and drop.** Drag a skill from the list straight into Claude's upload
   dialog; its `.skill` file comes along.
 - **Catches what the uploader rejects.** Frontmatter keys the Claude app doesn't
@@ -88,6 +96,7 @@ skill-bridge NAME ...         also send these skills on this Mac to Claude
 skill-bridge --setup NAME     copy a skill from your Claude account onto this Mac
 skill-bridge --hide NAME      stop offering to set it up on this Mac (--unhide to undo)
 skill-bridge --discard NAME   drop a waiting .skill file for a skill not in Claude yet
+skill-bridge --delete NAME    move a skill on this Mac to the Trash (your Claude account keeps its copy)
 skill-bridge --changes NAME   show what differs from the copy in your Claude account
 skill-bridge --no-open        don't open the folder in Finder
 ```
@@ -118,11 +127,14 @@ Skills you hide are remembered in `~/.config/skill-bridge/hidden.json`.
 
 - It reads `~/.claude/skills` and Claude Code's synced copy, and writes only to
   `~/Desktop/claude-skills-upload`, `~/.config/skill-bridge` and, when you
-  ask it to set up a skill, `~/.claude/skills/<name>`. Its only network request
+  ask it to set up a skill, `~/.claude/skills/<name>`. Deleting a skill moves
+  its folder (or link) to the Trash. Its only network request
   is the daily update check against GitHub's public releases, and downloading
   a new version from there; it has no login of its own.
 - The synced copy is how Claude Code stores your skills today; a future Claude
-  Code update could change that.
+  Code update could change that. If `~/.claude/settings.json` has
+  `"syncClaudeAiSkills": false` or `"syncClaudeAiPlugins": false`, Claude Code
+  doesn't download them.
 - The icon is drawn by `tools/make-icon.swift`.
 
 Not affiliated with Anthropic. Claude is a trademark of Anthropic.

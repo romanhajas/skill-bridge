@@ -1,11 +1,13 @@
 // Skills.swift - compare your skills with your Claude account and pack them for upload.
 //
-// Claude Code keeps a copy of the skills in your Claude account under
-// ~/.claude/skills/synced/<id>/ (with a manifest.json). Every skill of yours that
-// also lives in ~/.claude/skills/<name> is staged the way the Claude app expects
-// it, compared with that copy, and packed as <name>.skill (a ZIP) into
-// ~/Desktop/claude-skills-upload only when the two differ. So that folder always
-// holds exactly what needs uploading.
+// Claude Code keeps a copy of the skills in your Claude account. Skills uploaded
+// since Claude moved them to its Plugins page come down as plugins under
+// ~/.claude/plugins/synced/<id>/ (a plugin per upload, holding the one skill);
+// older ones under ~/.claude/skills/synced/<id>/. Both have a manifest.json.
+// Every skill of yours that also lives in ~/.claude/skills/<name> is staged the
+// way the Claude app expects it, compared with that copy, and packed as
+// <name>.skill (a ZIP) into ~/Desktop/claude-skills-upload only when the two
+// differ. So that folder always holds exactly what needs uploading.
 
 import Foundation
 
@@ -27,7 +29,18 @@ struct SkillRow: Identifiable, Sendable {
     let name: String
     let state: State
     var notes: [String] = []
+    /// In the Claude account (whatever its state here).
+    var inClaude = false
+    /// Where ~/.claude/skills/<name> points, when it is a link.
+    var linkTarget: String? = nil
     var id: String { name }
+
+    var onThisMac: Bool {
+        switch state {
+        case .onlyInClaude, .hidden: false
+        default: true
+        }
+    }
 }
 
 struct Report: Sendable {
@@ -62,6 +75,10 @@ enum Skills {
     static let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
     static let skillsDir = home.appendingPathComponent(".claude/skills")
     static let syncedRoot = skillsDir.appendingPathComponent("synced")
+    static let pluginsSyncedRoot = home.appendingPathComponent(".claude/plugins/synced")
+    /// Where you manage what you uploaded: skills since they moved to Claude's Plugins page, and before.
+    static let claudePluginsPage = URL(string: "https://claude.ai/customize/plugins/yours")!
+    static let claudeSkillsPage = URL(string: "https://claude.ai/customize/skills")!
     static let outDir = home.appendingPathComponent("Desktop/claude-skills-upload")
     static let configDir: URL = {
         let dir = home.appendingPathComponent(".config/skill-bridge")
@@ -94,7 +111,7 @@ enum Skills {
     /// send to Claude for the first time; an upload already waiting for one counts too.
     static func check(adding: [String] = []) -> Report {
         guard let claude = claudeCopy() else { return Report(noSync: true) }
-        let yours = Set(claude.yours)
+        let yours = Set(claude.skills.keys)
         let local = localSkills()
         let hidden = loadHidden()
         let config = Config.load()
@@ -115,7 +132,7 @@ enum Skills {
             do {
                 var (staged, notes) = try stage(name, in: tmp, config: config)
                 let isYours = yours.contains(name)
-                if isYours, try sameSkill(staged, claude.folder.appendingPathComponent(name)) {
+                if let remote = claude.skills[name], try sameSkill(staged, remote.folder) {
                     try? fm.removeItem(at: upload(for: name))
                     rows.append(SkillRow(name: name, state: .upToDate, notes: notes))
                 } else {
@@ -130,11 +147,15 @@ enum Skills {
                 rows.append(SkillRow(name: name, state: .failed(error.localizedDescription)))
             }
         }
-        for name in claude.yours.sorted() where !local.contains(name) {
+        for name in yours.sorted() where !local.contains(name) {
             rows.append(SkillRow(name: name, state: hidden.contains(name) ? .hidden : .onlyInClaude))
         }
         for name in local where !yours.contains(name) && !pendingNew.contains(name) {
             rows.append(SkillRow(name: name, state: .onlyOnMac))
+        }
+        for i in rows.indices {
+            rows[i].inClaude = yours.contains(rows[i].name)
+            if rows[i].onThisMac { rows[i].linkTarget = linkTarget(rows[i].name) }
         }
         return Report(rows: rows, syncedAt: claude.syncedAt)
     }
@@ -144,8 +165,10 @@ enum Skills {
     /// Copies a skill from your Claude account's copy into ~/.claude/skills.
     static func setUp(_ name: String) throws {
         guard let claude = claudeCopy() else { throw Problem("Can't find your Claude account's skills on this Mac.") }
-        let src = claude.folder.appendingPathComponent(name), dst = skillsDir.appendingPathComponent(name)
-        guard fm.fileExists(atPath: src.appendingPathComponent("SKILL.md").path) else { throw Problem("\(name) is not in your Claude account.") }
+        guard let src = claude.skills[name]?.folder, fm.fileExists(atPath: src.appendingPathComponent("SKILL.md").path) else {
+            throw Problem("\(name) is not in your Claude account.")
+        }
+        let dst = skillsDir.appendingPathComponent(name)
         guard !fm.fileExists(atPath: dst.path) else { throw Problem("\(name) is already on this Mac at \(dst.path).") }
         try copyTree(src, to: dst)
     }
@@ -161,14 +184,78 @@ enum Skills {
     /// Drops a waiting upload for a skill you no longer want to send to Claude.
     static func discard(_ name: String) { try? fm.removeItem(at: upload(for: name)) }
 
+    /// Moves a skill on this Mac to the Trash, with any .skill file waiting for it.
+    /// When ~/.claude/skills/<name> is a link (say, into a repository), only the link goes.
+    /// Your Claude account keeps its copy.
+    static func delete(_ name: String) throws {
+        guard localSkills().contains(name) else { throw Problem("\(name) is not in \(skillsDir.path).") }
+        try fm.trashItem(at: skillsDir.appendingPathComponent(name), resultingItemURL: nil)
+        discard(name)
+    }
+
+    /// Where ~/.claude/skills/<name> points, when it is a link.
+    static func linkTarget(_ name: String) -> String? {
+        guard let target = try? fm.destinationOfSymbolicLink(atPath: skillsDir.appendingPathComponent(name).path) else { return nil }
+        let path = target.hasPrefix("/") ? target : skillsDir.appendingPathComponent(target).standardizedFileURL.path
+        return path.hasPrefix(home.path + "/") ? "~" + path.dropFirst(home.path.count) : path
+    }
+
+    /// The claude.ai page where you delete a skill from your account. Claude offers
+    /// apps no way to do that on a personal account, so it's done there, by hand.
+    static func claudePage(for name: String) -> URL {
+        claudeCopy()?.skills[name]?.pluginID == nil ? claudeSkillsPage : claudePluginsPage
+    }
+
     // MARK: - Claude's copy and this Mac's skills
 
-    struct ClaudeCopy { let folder: URL; let yours: [String]; let syncedAt: Date }
+    /// One of your skills as Claude Code downloaded it: its folder, and the plugin it
+    /// came in when it was uploaded on Claude's Plugins page.
+    struct RemoteSkill { let folder: URL; let pluginID: String? }
+    struct ClaudeCopy { let skills: [String: RemoteSkill]; let syncedAt: Date }
 
-    /// The newest synced copy of the Claude account's skills. Anthropic's own
-    /// skills are left out; the rest are the ones you uploaded.
+    /// The skills you uploaded to your Claude account, from the newest synced copies.
+    /// Anthropic's own skills and plugins from the directories are left out.
     static func claudeCopy() -> ClaudeCopy? {
-        let dirs = (try? fm.contentsOfDirectory(at: syncedRoot, includingPropertiesForKeys: nil)) ?? []
+        let old = newestManifest(in: syncedRoot), new = newestManifest(in: pluginsSyncedRoot)
+        guard old != nil || new != nil else { return nil }
+        var skills: [String: RemoteSkill] = [:]
+        if let old {
+            for skill in old.manifest["skills"] as? [[String: Any]] ?? [] where !((skill["source"] as? String) ?? "").hasPrefix("anthropic") {
+                guard let name = skill["name"] as? String else { continue }
+                skills[name] = RemoteSkill(folder: old.folder.appendingPathComponent(name), pluginID: nil)
+            }
+        }
+        if let new {
+            // <folder>.meta.json names the plugin each folder holds; folder names needn't match plugin
+            // names. A new version comes down into a new folder (name~g2, ...) and the old one stays,
+            // listed in staleDirs, while a running Claude Code still uses it.
+            let stale = Set(new.manifest["staleDirs"] as? [String] ?? [])
+            var folders: [String: (dir: URL, at: Date)] = [:]
+            for meta in (try? fm.contentsOfDirectory(at: new.folder, includingPropertiesForKeys: nil)) ?? []
+            where meta.lastPathComponent.hasSuffix(".meta.json") {
+                let name = String(meta.lastPathComponent.dropLast(".meta.json".count))
+                guard !stale.contains(name), let data = try? Data(contentsOf: meta),
+                      let info = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let id = info["server_plugin_id"] as? String else { continue }
+                let at = (try? fm.attributesOfItem(atPath: meta.path)[.modificationDate] as? Date) ?? .distantPast
+                if let seen = folders[id], seen.at >= at { continue }
+                folders[id] = (new.folder.appendingPathComponent(name), at)
+            }
+            // An uploaded skill comes back as a plugin of the same name holding just that skill.
+            for plugin in new.manifest["plugins"] as? [[String: Any]] ?? [] where plugin["marketplaceKind"] as? String == "account_uploads" {
+                guard let id = plugin["pluginId"] as? String, let name = plugin["name"] as? String, let dir = folders[id]?.dir else { continue }
+                let inner = ((try? fm.contentsOfDirectory(at: dir.appendingPathComponent("skills"), includingPropertiesForKeys: nil)) ?? [])
+                    .filter { fm.fileExists(atPath: $0.appendingPathComponent("SKILL.md").path) }
+                guard inner.count == 1 else { continue }  // a plugin of several skills isn't one of these
+                skills[name] = RemoteSkill(folder: inner[0], pluginID: id)
+            }
+        }
+        return ClaudeCopy(skills: skills, syncedAt: max(old?.syncedAt ?? .distantPast, new?.syncedAt ?? .distantPast))
+    }
+
+    /// The account folder under `root` whose manifest.json Claude Code updated last.
+    private static func newestManifest(in root: URL) -> (manifest: [String: Any], folder: URL, syncedAt: Date)? {
+        let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         var best: (manifest: [String: Any], path: URL)?
         for dir in dirs {
             let path = dir.appendingPathComponent("manifest.json")
@@ -178,36 +265,35 @@ enum Skills {
         }
         guard let best else { return nil }
         let (manifest, path) = best
-        let skills = manifest["skills"] as? [[String: Any]] ?? []
-        let yours = skills.filter { !(($0["source"] as? String) ?? "").hasPrefix("anthropic") }.compactMap { $0["name"] as? String }
         let modified = (try? fm.attributesOfItem(atPath: path.path)[.modificationDate] as? Date) ?? .distantPast
-        let syncedAt = max(Date(timeIntervalSince1970: lastUpdated(manifest) / 1000), modified)
-        return ClaudeCopy(folder: path.deletingLastPathComponent(), yours: yours, syncedAt: syncedAt)
+        return (manifest, path.deletingLastPathComponent(), max(Date(timeIntervalSince1970: lastUpdated(manifest) / 1000), modified))
     }
 
     private static func lastUpdated(_ manifest: [String: Any]) -> Double { (manifest["lastUpdated"] as? NSNumber)?.doubleValue ?? 0 }
 
     /// Changes whenever Claude Code finishes a sync round (about every 10 minutes while it runs).
     static func claudeCopyStamp() -> Date? {
-        let dirs = (try? fm.contentsOfDirectory(at: syncedRoot, includingPropertiesForKeys: nil)) ?? []
+        let dirs = [syncedRoot, pluginsSyncedRoot].flatMap { (try? fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
         return dirs.flatMap { [$0.appendingPathComponent("manifest.json"), $0.appendingPathComponent(".last-complete-round")] }
             .compactMap { try? fm.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
             .max()
     }
 
-    /// True when Claude Code is set not to download the account's skills
-    /// (`"syncClaudeAiSkills": false` in ~/.claude/settings.json).
-    static var syncTurnedOff: Bool {
+    /// The settings that keep Claude Code from downloading the account's skills
+    /// (`"syncClaudeAiSkills": false`, and for uploads since the Plugins page
+    /// `"syncClaudeAiPlugins": false`, in ~/.claude/settings.json).
+    static var syncTurnedOff: [String] {
         guard let data = try? Data(contentsOf: home.appendingPathComponent(".claude/settings.json")),
-              let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
-        return (settings["syncClaudeAiSkills"] as? Bool) == false
+              let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
+        return ["syncClaudeAiSkills", "syncClaudeAiPlugins"].filter { (settings[$0] as? Bool) == false }
     }
 
     /// What to do when there is no synced copy to compare with.
     static var noSyncAdvice: String {
-        syncTurnedOff
-            ? "Claude Code is set not to download them: remove \"syncClaudeAiSkills\": false from ~/.claude/settings.json, then start Claude Code."
-            : "Open Claude Code once and sign in with your Claude account. It downloads your skills."
+        let off = syncTurnedOff
+        guard !off.isEmpty else { return "Open Claude Code once and sign in with your Claude account. It downloads your skills." }
+        let settings = off.map { "\"\($0)\": false" }.joined(separator: " and ")
+        return "Claude Code is set not to download them: remove \(settings) from ~/.claude/settings.json, then start Claude Code."
     }
 
     static func localSkills() -> [String] {
@@ -379,11 +465,9 @@ enum Skills {
         let tmp = fm.temporaryDirectory.appendingPathComponent("skill-bridge-changes-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: tmp) }
         let (staged, _) = try stage(name, in: tmp, config: Config.load())
-        guard let claude = claudeCopy(), claude.yours.contains(name),
-              fm.fileExists(atPath: claude.folder.appendingPathComponent(name).path) else {
+        guard let remote = claudeCopy()?.skills[name]?.folder, fm.fileExists(atPath: remote.path) else {
             return SkillChanges(isNew: true, files: files(staged).sorted().map { FileChange(path: $0, kind: .added) })
         }
-        let remote = claude.folder.appendingPathComponent(name)
         let here = Set(files(staged)), there = Set(files(remote))
         var out: [FileChange] = []
         for rel in here.union(there).sorted() {

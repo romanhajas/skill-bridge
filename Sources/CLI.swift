@@ -17,6 +17,7 @@ enum CLI {
       skill-bridge --setup NAME     copy a skill from your Claude account onto this Mac
       skill-bridge --hide NAME      stop offering to set it up on this Mac (--unhide to undo)
       skill-bridge --discard NAME   drop a waiting .skill file for a skill not in Claude yet
+      skill-bridge --delete NAME    move a skill on this Mac to the Trash (your Claude account keeps its copy)
       skill-bridge --changes NAME   show what differs from the copy in your Claude account
       skill-bridge --no-open        don't open the folder in Finder
 
@@ -26,7 +27,7 @@ enum CLI {
     static func run(_ args: [String]) -> Int32 {
         let flags = Set(args.filter { $0.hasPrefix("-") })
         let names = args.filter { !$0.hasPrefix("-") }
-        let known: Set<String> = ["--no-open", "--setup", "--hide", "--unhide", "--discard", "--changes", "-h", "--help"]
+        let known: Set<String> = ["--no-open", "--setup", "--hide", "--unhide", "--discard", "--delete", "--changes", "-h", "--help"]
         if !flags.subtracting(known).isEmpty {
             print("unknown option: \(flags.subtracting(known).sorted().joined(separator: " "))\n\n\(usage)")
             return 2
@@ -44,6 +45,14 @@ enum CLI {
             }
             if flags.contains("--discard") {
                 names.forEach(Skills.discard)
+                return 0
+            }
+            if flags.contains("--delete") {
+                for name in names {
+                    let link = Skills.linkTarget(name)
+                    try Skills.delete(name)
+                    print("  trashed    \(name)" + (link.map { " (the link; the files in \($0) stay)" } ?? ""))
+                }
                 return 0
             }
             if flags.contains("--changes") {

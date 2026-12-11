@@ -116,6 +116,8 @@ final class Model: ObservableObject {
     func setUp(_ name: String) { run { try Skills.setUp(name) } }
     func hide(_ name: String, _ hide: Bool) { run { try Skills.setHidden(name, hide) } }
     func discard(_ name: String) { run { Skills.discard(name) } }
+    func delete(_ name: String) { run { try Skills.delete(name) } }
+    func openClaudePage(for name: String) { NSWorkspace.shared.open(Skills.claudePage(for: name)) }
 
     /// Does `action`, then checks everything again, off the main thread.
     private func run(adding: [String] = [], _ action: @escaping @Sendable () throws -> Void) {
@@ -146,6 +148,9 @@ struct ContentView: View {
     @ObservedObject private var updater = Updater.shared
     @AppStorage("showLocal") private var showLocal = false
     @AppStorage("showHidden") private var showHidden = false
+    /// The skill waiting for "Move to Trash" or "Remove from Claude" to be confirmed.
+    @State private var toDelete: SkillRow?
+    @State private var toRemove: SkillRow?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -176,6 +181,43 @@ struct ContentView: View {
         } message: {
             Text(model.error ?? "")
         }
+        .alert("Move “\(toDelete?.name ?? "")” to the Trash?",
+               isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), presenting: toDelete) { row in
+            Button("Move to Trash", role: .destructive) { model.delete(row.name) }
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text(deleteMessage(row))
+        }
+        .alert("Remove “\(toRemove?.name ?? "")” from your Claude account?",
+               isPresented: Binding(get: { toRemove != nil }, set: { if !$0 { toRemove = nil } }), presenting: toRemove) { row in
+            Button("Open claude.ai") { model.openClaudePage(for: row.name) }
+                .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text(removeMessage(row))
+        }
+    }
+
+    private func deleteMessage(_ row: SkillRow) -> String {
+        var parts: [String] = []
+        if let target = row.linkTarget {
+            parts.append("~/.claude/skills/\(row.name) is a link to \(target). Only the link goes to the Trash; the files stay where they are.")
+        } else {
+            parts.append("Its folder goes from ~/.claude/skills to the Trash, so you can still put it back.")
+        }
+        if case .upload = row.state { parts.append("Its waiting .skill file goes too.") }
+        parts.append(row.inClaude
+            ? "Your Claude account keeps its copy: Set Up Here brings it back to this Mac."
+            : "It isn't in your Claude account.")
+        return parts.joined(separator: " ")
+    }
+
+    private func removeMessage(_ row: SkillRow) -> String {
+        var text = "Claude doesn't let apps delete skills from your account, so this is done on claude.ai: "
+            + "open \(row.name) there and delete it. "
+            + "It leaves this list once Claude Code syncs, about every 10 minutes while it runs."
+        if row.onThisMac { text += " The copy on this Mac stays." }
+        return text
     }
 
     private var header: some View {
@@ -330,9 +372,20 @@ struct ContentView: View {
             }
             Spacer()
             actions(row)
+            Menu {
+                moreItems(row)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(model.busy)
+            .help("More")
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
+        .contextMenu { moreItems(row) }
 
         if case .upload = row.state {
             // Drag the row to drop its .skill file into Claude's upload dialog or window.
@@ -379,6 +432,19 @@ struct ContentView: View {
         }
         .controlSize(.small)
         .disabled(model.busy)
+    }
+
+    /// The row's "⋯" menu, also its right-click menu.
+    @ViewBuilder
+    private func moreItems(_ row: SkillRow) -> some View {
+        if row.onThisMac {
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Skills.skillsDir.appendingPathComponent(row.name)]) }
+            Divider()
+            Button("Move to Trash…") { toDelete = row }
+        }
+        if row.inClaude {
+            Button("Remove from Claude…") { toRemove = row }
+        }
     }
 }
 
